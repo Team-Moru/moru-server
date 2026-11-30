@@ -4,11 +4,10 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moru.server.domain.routine.dto.RoutineGroupAiGenerateResponseDTO;
 import com.moru.server.global.config.GeminiRoutineProperties;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
-import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 import com.moru.server.global.exception.BusinessException;
@@ -19,7 +18,6 @@ import java.util.List;
 import java.util.Map;
 
 @Component
-@Slf4j
 public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
 
 
@@ -29,6 +27,7 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
     private final GeminiRoutineProperties properties;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final GeminiRoutineDiagnostics diagnostics;
 
     public GeminiRoutineGroupAiGenerator(
             GeminiRoutineProperties properties,
@@ -36,6 +35,7 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
 
     ) {
         this.properties = properties;
+        this.diagnostics = new GeminiRoutineDiagnostics("routine_group", properties);
         this.objectMapper = new ObjectMapper()
                 .enable(DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES)
                 .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
@@ -53,18 +53,15 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
 
     @Override
     public RoutineGroupAiGenerateResponseDTO generate(String userInput) {
-        boolean keyConfigured = StringUtils.hasText(properties.apiKey());
-        boolean modelConfigured = StringUtils.hasText(properties.model());
-        if (!keyConfigured || !modelConfigured) {
-            log.warn("Gemini routine configuration is incomplete. keyConfigured={}, modelConfigured={}",
-                    keyConfigured, modelConfigured);
+        if (!diagnostics.isConfigured(properties)) {
             throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
         }
         String url = BASE_URL + properties.model() + ":generateContent";
 
         Map<String, Object> requestBody = buildRequestBody(userInput);
 
-        byte[] response;
+        long startedAt = System.nanoTime();
+        ResponseEntity<byte[]> response;
         try {
             response = restClient.post()
                     .uri(url)
@@ -72,16 +69,19 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
                     .header("Content-Type", "application/json")
                     .body(requestBody)
                     .retrieve()
-                    .body(byte[].class);
+                    .toEntity(byte[].class);
         } catch (RestClientResponseException e) {
-            log.warn("Gemini routine request failed. upstreamStatus={}", e.getStatusCode().value());
+            diagnostics.httpFailure(e, startedAt);
             throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
         } catch (RestClientException e) {
-            log.warn("Gemini routine request failed. causeType={}", e.getMostSpecificCause().getClass().getSimpleName());
+            diagnostics.clientFailure(e, startedAt);
             throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
         }
 
-        return parseResponse(response);
+        int upstreamStatus = response.getStatusCode().value();
+        var result = parseResponse(response.getBody(), upstreamStatus, startedAt);
+        diagnostics.success(upstreamStatus, result.routines().size(), startedAt);
+        return result;
     }
 
     private Map<String, Object> buildRequestBody(String userInput) {
@@ -140,27 +140,36 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
         );
     }
 
-    private RoutineGroupAiGenerateResponseDTO parseResponse(byte[] response) {
+    private RoutineGroupAiGenerateResponseDTO parseResponse(byte[] response, int upstreamStatus, long startedAt) {
         if (response == null || response.length == 0) {
-            throw new BusinessException(ErrorStatus.AI_ROUTINE_PARSE_FAILED);
+            throw parseFailure("empty_response", upstreamStatus, startedAt);
         }
         try {
             var root = objectMapper.readTree(response);
-            var text = root == null ? null : root.path("candidates").path(0).path("content")
-                    .path("parts").path(0).path("text");
-            if (text == null || !text.isTextual()) {
-                throw new BusinessException(ErrorStatus.AI_ROUTINE_PARSE_FAILED);
+            if (root == null) {
+                throw parseFailure("empty_response", upstreamStatus, startedAt);
+            }
+            var text = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
+            if (!text.isTextual()) {
+                String reason = root.path("promptFeedback").hasNonNull("blockReason")
+                        ? "prompt_blocked" : "missing_candidate_text";
+                throw parseFailure(reason, upstreamStatus, startedAt);
             }
             var result = objectMapper.readValue(text.asText(), RoutineGroupAiGenerateResponseDTO.class);
             if (result == null || result.title() == null || result.description() == null
                     || result.routines() == null || result.routines().isEmpty()
                     || result.routines().stream().anyMatch(item -> item == null || item.title() == null
                     || item.type() == null || item.durationSecond() < 0)) {
-                throw new BusinessException(ErrorStatus.AI_ROUTINE_PARSE_FAILED);
+                throw parseFailure("invalid_routine", upstreamStatus, startedAt);
             }
             return result;
         } catch (IOException e) {
-            throw new BusinessException(ErrorStatus.AI_ROUTINE_PARSE_FAILED);
+            throw parseFailure("invalid_json_or_schema", upstreamStatus, startedAt);
         }
+    }
+
+    private BusinessException parseFailure(String reason, int upstreamStatus, long startedAt) {
+        diagnostics.parseFailure(reason, upstreamStatus, startedAt);
+        return new BusinessException(ErrorStatus.AI_ROUTINE_PARSE_FAILED);
     }
 }
