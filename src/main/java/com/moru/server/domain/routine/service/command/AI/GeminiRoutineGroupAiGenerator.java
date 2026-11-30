@@ -4,10 +4,13 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moru.server.domain.routine.dto.RoutineGroupAiGenerateResponseDTO;
 import com.moru.server.global.config.GeminiRoutineProperties;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import com.moru.server.global.exception.BusinessException;
 import com.moru.server.global.response.code.status.ErrorStatus;
 
@@ -16,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 
 @Component
+@Slf4j
 public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
 
 
@@ -49,6 +53,13 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
 
     @Override
     public RoutineGroupAiGenerateResponseDTO generate(String userInput) {
+        boolean keyConfigured = StringUtils.hasText(properties.apiKey());
+        boolean modelConfigured = StringUtils.hasText(properties.model());
+        if (!keyConfigured || !modelConfigured) {
+            log.warn("Gemini routine configuration is incomplete. keyConfigured={}, modelConfigured={}",
+                    keyConfigured, modelConfigured);
+            throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
+        }
         String url = BASE_URL + properties.model() + ":generateContent";
 
         Map<String, Object> requestBody = buildRequestBody(userInput);
@@ -62,7 +73,11 @@ public class GeminiRoutineGroupAiGenerator implements RoutineGroupAiGenerator {
                     .body(requestBody)
                     .retrieve()
                     .body(byte[].class);
+        } catch (RestClientResponseException e) {
+            log.warn("Gemini routine request failed. upstreamStatus={}", e.getStatusCode().value());
+            throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
         } catch (RestClientException e) {
+            log.warn("Gemini routine request failed. causeType={}", e.getMostSpecificCause().getClass().getSimpleName());
             throw new BusinessException(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
         }
 

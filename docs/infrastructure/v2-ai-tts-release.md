@@ -2,7 +2,7 @@
 
 ## 설정
 
-- 기존 운영 Compose의 `.env`에서 `GEMINI_ROUTINE_MODEL`을 확인합니다. 출시 후보인 `gemini-3.5-flash-lite`로 운영 프로젝트의 루틴 초안과 타이머 단계 생성을 검증합니다.
+- 운영 Compose의 `.env`에서 `GEMINI_ROUTINE_API_KEY`와 `GEMINI_ROUTINE_MODEL=gemini-3.5-flash-lite`를 확인합니다. 기존에 `gemini-3.5-flash`를 지정했다면 값을 바꾼 뒤 컨테이너를 다시 생성합니다. 배포 후 루틴 초안과 타이머 단계 생성을 확인합니다.
 - 기존 Google Cloud TTS와 비공개 S3가 활성화되어 있는지 확인합니다. 서명 URL의 동작은 iOS 또는 별도 브라우저에서 검증합니다.
 - 아래 이름은 Spring Boot 환경 변수입니다. 앱 컨테이너가 읽는 `.env`에서 설정하며, [운영 한도 정책](v2-usage-limits.md)에 따라 조정합니다.
   - 발급과 갱신은 `MORU_V2_REGISTRATIONPERMINUTE`, `MORU_V2_REFRESHPERMINUTE`를 사용합니다.
