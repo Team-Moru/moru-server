@@ -7,9 +7,13 @@ import com.moru.server.global.exception.BusinessException;
 import com.moru.server.global.logging.SanitizedLogException;
 import com.moru.server.global.response.code.status.ErrorStatus;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -29,12 +33,14 @@ public class GeminiRoutineStepGenerator implements RoutineStepGenerator {
     private final GeminiRoutineProperties properties;
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final GeminiRoutineDiagnostics diagnostics;
 
     public GeminiRoutineStepGenerator(
             GeminiRoutineProperties properties,
             RestClient.Builder restClientBuilder
     ) {
         this.properties = properties;
+        this.diagnostics = new GeminiRoutineDiagnostics("timer_steps", properties);
         this.objectMapper = new ObjectMapper();
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
@@ -52,22 +58,44 @@ public class GeminiRoutineStepGenerator implements RoutineStepGenerator {
             return List.of();
         }
 
+        if (!diagnostics.isConfigured(properties)) {
+            throw new BusinessException(ErrorStatus.ROUTINE_STEP_GENERATION_FAILED);
+        }
         String url = BASE_URL + properties.model() + ":generateContent";
         Map<String, Object> requestBody = buildRequestBody(timerRoutineTitles);
 
-        Map<String, Object> response = restClient.post()
-                .uri(url)
-                .header("x-goog-api-key", properties.apiKey())
-                .header("Content-Type", "application/json")
-                .body(requestBody)
-                .retrieve()
-                .body(Map.class);
-
-        if (response == null) {
-            throw stepGenerationFailed(FailureReason.EMPTY_RESPONSE_BODY);
+        long startedAt = System.nanoTime();
+        ResponseEntity<Map<String, Object>> response;
+        try {
+            response = restClient.post()
+                    .uri(url)
+                    .header("x-goog-api-key", properties.apiKey())
+                    .header("Content-Type", "application/json")
+                    .body(requestBody)
+                    .retrieve()
+                    .toEntity(new ParameterizedTypeReference<>() {});
+        } catch (RestClientResponseException e) {
+            diagnostics.httpFailure(e, startedAt);
+            throw e;
+        } catch (RestClientException e) {
+            diagnostics.clientFailure(e, startedAt);
+            throw e;
         }
 
-        return parseResponse(response, timerRoutineTitles.size());
+        int upstreamStatus = response.getStatusCode().value();
+        if (response.getBody() == null) {
+            diagnostics.parseFailure("empty_response", upstreamStatus, startedAt);
+            throw stepGenerationFailed(FailureReason.EMPTY_RESPONSE_BODY);
+        }
+        List<List<String>> result;
+        try {
+            result = parseResponse(response.getBody(), timerRoutineTitles.size());
+        } catch (RuntimeException e) {
+            diagnostics.parseFailure("invalid_steps_response", upstreamStatus, startedAt);
+            throw e;
+        }
+        diagnostics.success(upstreamStatus, result.stream().mapToInt(List::size).sum(), startedAt);
+        return result;
     }
 
     private Map<String, Object> buildRequestBody(List<String> titles) {

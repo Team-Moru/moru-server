@@ -3,12 +3,16 @@ package com.moru.server.domain.routine.service.command.AI;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.moru.server.domain.routine.entity.enums.RoutineType;
 import com.moru.server.global.config.GeminiRoutineProperties;
 import com.moru.server.global.exception.BusinessException;
 import com.moru.server.global.response.code.status.ErrorStatus;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
@@ -31,6 +35,38 @@ class GeminiRoutineGroupAiGeneratorTest {
     void reportsProviderStatusAsUpstreamFailure() {
         assertFailure(generator(response(HttpStatus.TOO_MANY_REQUESTS, "{\"candidates\":")),
                 ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE);
+    }
+
+    @Test
+    void logsGoogleStatusWithoutRecordingErrorMessageOrCredentials() {
+        String body = """
+                {"error":{"status":"NOT_FOUND","message":"PRIVATE-upstream-message",
+                    "details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"UNTRUSTED"},
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_NOT_FOUND"}
+                    ]}}
+                """;
+        Logger logger = (Logger) LoggerFactory.getLogger(GeminiRoutineDiagnostics.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            var generator = generator(response(HttpStatus.NOT_FOUND, body));
+            assertThatThrownBy(() -> generator.generate("PRIVATE-user-input"))
+                    .isInstanceOfSatisfying(BusinessException.class,
+                            e -> assertThat(e.getBaseCode()).isEqualTo(ErrorStatus.AI_ROUTINE_UPSTREAM_UNAVAILABLE));
+            assertThat(appender.list).singleElement().satisfies(event -> {
+                assertThat(event.getFormattedMessage())
+                        .contains("operation=routine_group", "model=gemini-test-model", "outcome=http_error",
+                                "upstreamStatus=404", "googleStatus=NOT_FOUND", "googleReason=MODEL_NOT_FOUND",
+                                "durationMs=")
+                        .doesNotContain("PRIVATE", "test-key", "UNTRUSTED");
+                assertThat(event.getThrowableProxy()).isNull();
+            });
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test
@@ -63,7 +99,7 @@ class GeminiRoutineGroupAiGeneratorTest {
     }
 
     private static GeminiRoutineGroupAiGenerator generator(ClientHttpRequestInterceptor interceptor) {
-        return new GeminiRoutineGroupAiGenerator(new GeminiRoutineProperties("test-key", "test-model"),
+        return new GeminiRoutineGroupAiGenerator(new GeminiRoutineProperties("test-key", "gemini-test-model"),
                 RestClient.builder().requestInterceptor(interceptor));
     }
 

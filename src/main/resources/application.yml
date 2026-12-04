@@ -52,3 +52,6 @@ aws:
   s3:
     enabled: ${AWS_S3_ENABLED:false}
 
+gemini-routine:
+  api-key: ${GEMINI_ROUTINE_API_KEY:}
+  model: ${GEMINI_ROUTINE_MODEL:${GEMINI_ROUTINE_API_MODEL:gemini-3.5-flash-lite}}
